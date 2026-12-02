@@ -9,7 +9,77 @@ using System.Windows.Automation;
 
 namespace ExplorerTabRouter {
     public static class ExplorerManager {
+        private const string ROUTE_MUTEX_NAME = @"Local\ExplorerTabRouter_Route_Lock";
         private static readonly object _routeLock = new object();
+        private static readonly object _tabNotifyLock = new object();
+        private static long _tabNotifySeq = 0;
+        private static long _lastNavFinishTicks = 0;
+
+        private static IDisposable EnterRouteMutex() {
+            Mutex mutex = null;
+            bool acquired = false;
+            try {
+                mutex = new Mutex(false, ROUTE_MUTEX_NAME);
+                try {
+                    acquired = mutex.WaitOne(6000);
+                } catch (AbandonedMutexException) {
+                    acquired = true;
+                }
+            } catch {
+                if (mutex != null) {
+                    try { mutex.Dispose(); } catch {}
+                    mutex = null;
+                }
+            }
+            return new RouteMutexScope(mutex, acquired);
+        }
+
+        private sealed class RouteMutexScope : IDisposable {
+            private Mutex _mutex;
+            private bool _acquired;
+            public RouteMutexScope(Mutex mutex, bool acquired) {
+                _mutex = mutex;
+                _acquired = acquired;
+            }
+            public void Dispose() {
+                if (_mutex != null) {
+                    if (_acquired) {
+                        try { _mutex.ReleaseMutex(); } catch {}
+                        _acquired = false;
+                    }
+                    try { _mutex.Dispose(); } catch {}
+                    _mutex = null;
+                }
+            }
+        }
+
+        public static void NotifyTabCreated(IntPtr cabinet, IntPtr tabHwnd) {
+            Interlocked.Increment(ref _tabNotifySeq);
+            lock (_tabNotifyLock) {
+                Monitor.PulseAll(_tabNotifyLock);
+            }
+        }
+
+        private static IntPtr WaitForNewTabCreated(IntPtr cabinet, HashSet<IntPtr> existingTabs, int timeoutMs) {
+            Stopwatch sw = Stopwatch.StartNew();
+            while (true) {
+                long seq = Interlocked.Read(ref _tabNotifySeq);
+                List<IntPtr> curTabs = Win32.GetTabsForCabinet(cabinet);
+                foreach (IntPtr t in curTabs) {
+                    if (!existingTabs.Contains(t)) {
+                        return t;
+                    }
+                }
+                int remaining = timeoutMs - (int)sw.ElapsedMilliseconds;
+                if (remaining <= 0) return IntPtr.Zero;
+                int waitStep = remaining < 5 ? remaining : 5;
+                lock (_tabNotifyLock) {
+                    if (Interlocked.Read(ref _tabNotifySeq) == seq) {
+                        Monitor.Wait(_tabNotifyLock, waitStep);
+                    }
+                }
+            }
+        }
 
         public static bool IsRecycleBinPath(string path) {
             if (string.IsNullOrEmpty(path)) return false;
@@ -37,6 +107,7 @@ namespace ExplorerTabRouter {
         }
 
         private static bool RouteOpenCore(string targetPath, bool forceNewWindow) {
+            using (Win32.EnterHighResTimer())
             using (Win32.AttachToInteractiveDesktop()) {
                 List<string> selectedItems = null;
                 string raw = (targetPath ?? string.Empty).Trim();
@@ -76,17 +147,23 @@ namespace ExplorerTabRouter {
                     return true;
                 }
 
-                // 3. 串行化标签页路由与新建操作，防止并发发送 CMD_NEW_TAB 导致 Win11 标签栏状态错乱
-                lock (_routeLock) {
-                    if (!string.IsNullOrEmpty(resolvedPath)) {
-                        if (TrySwitchToExistingTab(targetCabinet, resolvedPath, null, selectedItems)) {
-                            Win32.ForceForegroundWindow(targetCabinet);
-                            return true;
+                // 3. 进程内+跨进程串行化标签页路由与新建操作，防止守护进程与 CLI 调用并发导致 Win11 标签栏状态错乱
+                lock (_routeLock)
+                using (EnterRouteMutex()) {
+                    IShellWindowsDisp shellWindows = ShellCom.CreateShellWindows();
+                    try {
+                        if (!string.IsNullOrEmpty(resolvedPath)) {
+                            if (TrySwitchToExistingTab(targetCabinet, resolvedPath, shellWindows, selectedItems)) {
+                                Win32.ForceForegroundWindow(targetCabinet);
+                                return true;
+                            }
                         }
-                    }
 
-                    // 4. 在该窗口中新建 Tab 并导航
-                    return OpenNewTabAndNavigate(targetCabinet, resolvedPath, null, selectedItems);
+                        // 4. 在该窗口中新建 Tab 并导航
+                        return OpenNewTabAndNavigate(targetCabinet, resolvedPath, shellWindows, selectedItems);
+                    } finally {
+                        ShellCom.ReleaseCom(shellWindows);
+                    }
                 }
             }
         }
@@ -94,7 +171,8 @@ namespace ExplorerTabRouter {
         /// <summary>
         /// 将路径路由至指定的已知宿主 Explorer 窗口
         /// </summary>
-        public static bool RouteOpenIntoCabinet(IntPtr targetCabinet, string targetPath, dynamic sharedShell = null, IList<string> selectedItems = null) {
+        public static bool RouteOpenIntoCabinet(IntPtr targetCabinet, string targetPath, IShellWindowsDisp sharedShellWindows = null, IList<string> selectedItems = null) {
+            using (Win32.EnterHighResTimer())
             using (Win32.AttachToInteractiveDesktop()) {
                 string resolvedPath = NormalizePath(targetPath);
                 if (string.IsNullOrEmpty(resolvedPath)) {
@@ -102,19 +180,20 @@ namespace ExplorerTabRouter {
                     return false;
                 }
 
-                lock (_routeLock) {
-                    bool ownShell = (sharedShell == null);
-                    dynamic shell = sharedShell ?? Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                lock (_routeLock)
+                using (EnterRouteMutex()) {
+                    bool ownShell = (sharedShellWindows == null);
+                    IShellWindowsDisp shellWindows = sharedShellWindows ?? ShellCom.CreateShellWindows();
                     try {
-                        if (TrySwitchToExistingTab(targetCabinet, resolvedPath, shell, selectedItems)) {
+                        if (TrySwitchToExistingTab(targetCabinet, resolvedPath, shellWindows, selectedItems)) {
                             Win32.ForceForegroundWindow(targetCabinet);
                             return true;
                         }
 
-                        return OpenNewTabAndNavigate(targetCabinet, resolvedPath, shell, selectedItems);
+                        return OpenNewTabAndNavigate(targetCabinet, resolvedPath, shellWindows, selectedItems);
                     } finally {
-                        if (ownShell && shell != null && Marshal.IsComObject(shell)) {
-                            try { Marshal.FinalReleaseComObject(shell); } catch {}
+                        if (ownShell) {
+                            ShellCom.ReleaseCom(shellWindows);
                         }
                     }
                 }
@@ -137,16 +216,15 @@ namespace ExplorerTabRouter {
             }
         }
 
-        private static int CountCabinetBrowsers(dynamic shell, IntPtr cabinet) {
+        private static int CountCabinetBrowsers(IShellWindowsDisp shellWindows, IntPtr cabinet) {
             int count = 0;
+            if (shellWindows == null) return 0;
             try {
-                dynamic windows = shell.Windows();
-                if (windows == null) return 0;
-                int total = windows.Count;
+                int total = shellWindows.Count;
                 for (int i = 0; i < total; i++) {
                     try {
-                        dynamic w = windows.Item(i);
-                        if (w != null && Convert.ToInt64(w.HWND) == (long)cabinet) {
+                        IWebBrowser2Disp wb = shellWindows.Item(i) as IWebBrowser2Disp;
+                        if (wb != null && wb.HWND == (long)cabinet) {
                             count++;
                         }
                     } catch {}
@@ -155,11 +233,20 @@ namespace ExplorerTabRouter {
             return count;
         }
 
-        private static bool OpenNewTabAndNavigate(IntPtr cabinet, string targetPath, dynamic shell = null, IList<string> selectedItems = null) {
-            bool ownShell = (shell == null);
-            dynamic currentShell = shell;
+        private static bool OpenNewTabAndNavigate(IntPtr cabinet, string targetPath, IShellWindowsDisp shellWindows = null, IList<string> selectedItems = null) {
+            bool ownShell = (shellWindows == null);
+            IShellWindowsDisp currentShell = shellWindows;
             try {
-                currentShell = shell ?? Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                currentShell = shellWindows ?? ShellCom.CreateShellWindows();
+
+                // 尾延迟懒等待：仅当并发请求在 40ms 内紧跟进来时才补足间隔，单次打开 0ms 尾等待
+                if (_lastNavFinishTicks != 0) {
+                    double elapsedMs = (Stopwatch.GetTimestamp() - _lastNavFinishTicks) * 1000.0 / Stopwatch.Frequency;
+                    if (elapsedMs >= 0 && elapsedMs < 40.0) {
+                        int pad = (int)Math.Ceiling(40.0 - elapsedMs);
+                        if (pad > 0) Thread.Sleep(pad);
+                    }
+                }
 
                 // 1. 记录新建 Tab 前该宿主窗口已有的底层 ShellTabWindowClass 句柄集合与 Browser 数
                 HashSet<IntPtr> existingTabHwnds = new HashSet<IntPtr>(Win32.GetTabsForCabinet(cabinet));
@@ -171,7 +258,7 @@ namespace ExplorerTabRouter {
                 // 2. 发送新建标签命令 (0xA21B / Ctrl+T)，仅发送一次
                 Win32.PostMessage(cabinet, Win32.WM_COMMAND, (IntPtr)Win32.CMD_NEW_TAB, IntPtr.Zero);
 
-                // 3. 如果需要导航到具体路径，等待新 Tab 完成初始 SHELLDLL_DefView 视图挂载后再导航，并确认导航彻底完成
+                // 3. 如果需要导航到具体路径，事件驱动等待新 Tab 完成初始 SHELLDLL_DefView 视图挂载后再导航
                 if (!string.IsNullOrEmpty(targetPath)) {
                     NavigateNewTab(cabinet, targetPath, existingTabHwnds, initialCabinetTabCount, currentShell, selectedItems);
                 }
@@ -181,33 +268,39 @@ namespace ExplorerTabRouter {
                 Trace.WriteLine("OpenNewTabAndNavigate error: " + ex.Message);
                 return false;
             } finally {
-                if (ownShell && currentShell != null && Marshal.IsComObject(currentShell)) {
-                    try { Marshal.FinalReleaseComObject(currentShell); } catch {}
+                if (ownShell) {
+                    ShellCom.ReleaseCom(currentShell);
                 }
             }
         }
 
-        private static bool PerformBrowserNavigate(dynamic browser, string targetPath, dynamic shell) {
+        private static bool PerformBrowserNavigate(IWebBrowser2Disp browser, string targetPath) {
             if (browser == null) return false;
+
             if (IsRecycleBinPath(targetPath)) {
+                if (ShellCom.TryNavigateToPidl(browser, "shell:RecycleBinFolder")) {
+                    return true;
+                }
                 try {
-                    browser.Navigate2(10);
+                    object folderId = 10;
+                    object empty = System.Reflection.Missing.Value;
+                    browser.Navigate2(ref folderId, ref empty, ref empty, ref empty, ref empty);
                     return true;
                 } catch {}
             }
-            try {
-                browser.Navigate2(targetPath);
-                return true;
-            } catch {
-                try {
-                    dynamic folder = shell.NameSpace(targetPath);
-                    if (folder != null) {
-                        browser.Navigate2(folder.Self);
-                        return true;
-                    }
-                } catch {}
+
+            if (targetPath.StartsWith("::{", StringComparison.OrdinalIgnoreCase) ||
+                targetPath.StartsWith("shell:", StringComparison.OrdinalIgnoreCase)) {
+                if (ShellCom.TryNavigateToPidl(browser, targetPath)) {
+                    return true;
+                }
             }
-            return false;
+
+            if (ShellCom.TryNavigateString(browser, targetPath)) {
+                return true;
+            }
+
+            return ShellCom.TryNavigateToPidl(browser, targetPath);
         }
 
         private static bool IsDefaultNewTabTitle(string title) {
@@ -225,47 +318,33 @@ namespace ExplorerTabRouter {
                    targetPath.IndexOf("{20D04FE0-3AEA-1069-A2D8-08002B30309D}", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private static bool NavigateNewTab(IntPtr cabinet, string targetPath, HashSet<IntPtr> existingTabHwnds, int initialCabinetTabCount, dynamic shell, IList<string> selectedItems = null) {
-            IntPtr newTabHwnd = IntPtr.Zero;
-            dynamic newTabBrowser = null;
+        private static bool NavigateNewTab(IntPtr cabinet, string targetPath, HashSet<IntPtr> existingTabHwnds, int initialCabinetTabCount, IShellWindowsDisp shellWindows, IList<string> selectedItems = null) {
+            IntPtr newTabHwnd = WaitForNewTabCreated(cabinet, existingTabHwnds, 1500);
+            if (newTabHwnd == IntPtr.Zero || shellWindows == null) return false;
 
-            // 第一阶段：精准捕获新建的 ShellTabWindowClass 句柄及其对应的 COM Browser 对象
-            for (int retry = 0; retry < 80; retry++) {
-                if (retry > 0) Thread.Sleep(10);
+            IWebBrowser2Disp newTabBrowser = null;
+            Stopwatch regSw = Stopwatch.StartNew();
+
+            // 第一阶段：1ms 精度倒序匹配新 Tab 在 IShellWindows 中的 IWebBrowser2Disp（新标签通常位于末尾）
+            while (regSw.ElapsedMilliseconds < 2000) {
                 try {
-                    if (newTabHwnd == IntPtr.Zero) {
-                        List<IntPtr> curTabs = Win32.GetTabsForCabinet(cabinet);
-                        foreach (IntPtr t in curTabs) {
-                            if (!existingTabHwnds.Contains(t)) {
-                                newTabHwnd = t;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (newTabHwnd == IntPtr.Zero) continue;
-
-                    dynamic windows = shell.Windows();
-                    if (windows == null) continue;
-                    int curCount = windows.Count;
-
+                    int curCount = shellWindows.Count;
                     int cabTabCount = 0;
-                    dynamic matchedBrowser = null;
-                    dynamic lastCabBrowser = null;
+                    IWebBrowser2Disp matchedBrowser = null;
+                    IWebBrowser2Disp newestCabBrowser = null;
 
-                    for (int i = 0; i < curCount; i++) {
+                    for (int i = curCount - 1; i >= 0; i--) {
                         try {
-                            dynamic w = windows.Item(i);
-                            if (w != null) {
-                                object hwndObj = w.HWND;
-                                if (hwndObj != null && Convert.ToInt64(hwndObj) == (long)cabinet) {
-                                    cabTabCount++;
-                                    lastCabBrowser = w;
-                                    IntPtr bTabHwnd = Win32.GetTabHwndFromBrowser(w);
-                                    if (bTabHwnd != IntPtr.Zero && bTabHwnd == newTabHwnd) {
-                                        matchedBrowser = w;
-                                        break;
-                                    }
+                            IWebBrowser2Disp wb = shellWindows.Item(i) as IWebBrowser2Disp;
+                            if (wb != null && wb.HWND == (long)cabinet) {
+                                cabTabCount++;
+                                if (newestCabBrowser == null) {
+                                    newestCabBrowser = wb;
+                                }
+                                IntPtr bTabHwnd = Win32.GetTabHwndFromBrowser(wb);
+                                if (bTabHwnd != IntPtr.Zero && bTabHwnd == newTabHwnd) {
+                                    matchedBrowser = wb;
+                                    break;
                                 }
                             }
                         } catch {}
@@ -275,61 +354,68 @@ namespace ExplorerTabRouter {
                         newTabBrowser = matchedBrowser;
                         break;
                     }
-                    if (cabTabCount > initialCabinetTabCount && lastCabBrowser != null) {
-                        newTabBrowser = lastCabBrowser;
+                    if (cabTabCount > initialCabinetTabCount && newestCabBrowser != null) {
+                        newTabBrowser = newestCabBrowser;
                         break;
                     }
                 } catch {}
+
+                Thread.Sleep(8);
             }
 
-            if (newTabBrowser == null) return false;
+            if (newTabBrowser == null) {
+                // 极端超时兜底：关闭刚刚新建的空白标签页，绝不在宿主窗口留下 "This PC" 空标签
+                IntPtr closeTarget = (newTabHwnd != IntPtr.Zero) ? newTabHwnd : cabinet;
+                Win32.PostMessage(closeTarget, Win32.WM_COMMAND, (IntPtr)Win32.CMD_CLOSE_TAB, IntPtr.Zero);
+                return false;
+            }
 
             // 第二阶段：等待新 Tab 完成默认初始页 (This PC / 主文件夹) 的 SHELLDLL_DefView 视图激活与 XAML TabViewItem 绑定
-            for (int waitInit = 0; waitInit < 50; waitInit++) {
+            for (int waitInit = 0; waitInit < 100; waitInit++) {
                 try {
-                    bool defViewReady = (newTabHwnd == IntPtr.Zero) || Win32.IsTabDefViewReady(newTabHwnd);
+                    bool defViewReady = Win32.IsTabDefViewReady(newTabHwnd);
                     bool isBusy = false;
-                    try { isBusy = (bool)newTabBrowser.Busy; } catch {}
+                    try { isBusy = newTabBrowser.Busy; } catch {}
                     string locName = null;
-                    try { locName = (string)newTabBrowser.LocationName; } catch {}
+                    try { locName = newTabBrowser.LocationName; } catch {}
 
                     if (defViewReady && !isBusy && !string.IsNullOrEmpty(locName)) {
                         break;
                     }
                 } catch {}
-                Thread.Sleep(10);
+                Thread.Sleep(5);
             }
-            Thread.Sleep(25);
+            Thread.Sleep(20);
 
             // 第三阶段：执行导航并等待目标路径、SHELLDLL_DefView 以及标签页标题彻底摆脱 "This PC" 状态
-            if (!PerformBrowserNavigate(newTabBrowser, targetPath, shell)) {
+            if (!PerformBrowserNavigate(newTabBrowser, targetPath)) {
                 return false;
             }
 
             bool targetIsDefault = IsTargetDefaultNewTab(targetPath);
             bool reachedTarget = false;
-            for (int check = 0; check < 70; check++) {
-                Thread.Sleep(15);
+            for (int check = 0; check < 130; check++) {
+                Thread.Sleep(8);
                 try {
                     bool isBusy = false;
-                    try { isBusy = (bool)newTabBrowser.Busy; } catch {}
+                    try { isBusy = newTabBrowser.Busy; } catch {}
                     string curPath = DaemonWatcher.ExtractPathFromBrowser(newTabBrowser);
                     string locName = null;
-                    try { locName = (string)newTabBrowser.LocationName; } catch {}
-                    string tabWinTitle = (newTabHwnd != IntPtr.Zero) ? Win32.GetWindowTitle(newTabHwnd) : locName;
+                    try { locName = newTabBrowser.LocationName; } catch {}
+                    string tabWinTitle = Win32.GetWindowTitle(newTabHwnd);
 
                     bool pathOk = IsPathMatch(targetPath, curPath);
                     bool titleUpdated = targetIsDefault || (!IsDefaultNewTabTitle(locName) && !IsDefaultNewTabTitle(tabWinTitle));
-                    bool defViewReady = (newTabHwnd == IntPtr.Zero) || Win32.IsTabDefViewReady(newTabHwnd);
+                    bool defViewReady = Win32.IsTabDefViewReady(newTabHwnd);
 
                     if (!isBusy && pathOk && titleUpdated && defViewReady) {
                         reachedTarget = true;
                         break;
                     }
 
-                    // 若第 15 次 (~225ms) 或第 35 次 (~525ms) 仍卡在 This PC 默认标题或路径未就绪，自动重发一次 Navigate2
-                    if ((check == 15 || check == 35) && !isBusy && (!pathOk || !titleUpdated)) {
-                        PerformBrowserNavigate(newTabBrowser, targetPath, shell);
+                    // 若在 ~200ms 或 ~480ms 仍卡在 This PC 默认标题或路径未就绪，自动重发一次 Navigate2
+                    if ((check == 25 || check == 60) && !isBusy && (!pathOk || !titleUpdated)) {
+                        PerformBrowserNavigate(newTabBrowser, targetPath);
                     }
                 } catch {}
             }
@@ -338,30 +424,16 @@ namespace ExplorerTabRouter {
                 SelectItemsInBrowser(newTabBrowser, selectedItems);
             }
 
-            // 留出 35ms 供 Win11 XAML TabView 完成 UI 同步，防止并发打开下一个文件夹时冲撞当前标签
-            Thread.Sleep(35);
+            // 记录本次导航完成时间戳（由下一个并发请求按需补足 35ms，单次打开 0ms 尾等待）
+            _lastNavFinishTicks = Stopwatch.GetTimestamp();
             return reachedTarget;
         }
 
-        private static void WaitAndSelectItemsInBrowser(dynamic browser, string targetPath, IList<string> selectedItems) {
-            if (browser == null || selectedItems == null || selectedItems.Count == 0) return;
-            for (int i = 0; i < 40; i++) {
-                Thread.Sleep(15);
-                try {
-                    string curPath = DaemonWatcher.ExtractPathFromBrowser(browser);
-                    if (IsPathMatch(targetPath, curPath)) {
-                        if (SelectItemsInBrowser(browser, selectedItems)) {
-                            return;
-                        }
-                    }
-                } catch {}
-            }
-        }
-
-        public static bool SelectItemsInBrowser(dynamic browser, IList<string> selectedItems) {
-            if (browser == null || selectedItems == null || selectedItems.Count == 0) return false;
+        public static bool SelectItemsInBrowser(object browserObj, IList<string> selectedItems) {
+            if (browserObj == null || selectedItems == null || selectedItems.Count == 0) return false;
             try {
-                dynamic doc = browser.Document;
+                IWebBrowser2Disp wb = browserObj as IWebBrowser2Disp;
+                dynamic doc = (wb != null) ? wb.Document : ((dynamic)browserObj).Document;
                 if (doc == null) return false;
                 dynamic folder = doc.Folder;
                 if (folder == null) return false;
@@ -387,43 +459,39 @@ namespace ExplorerTabRouter {
             }
         }
 
-        private static bool TrySwitchToExistingTab(IntPtr cabinet, string targetPath, dynamic shell = null, IList<string> selectedItems = null) {
-            bool ownShell = (shell == null);
-            dynamic currentShell = shell;
+        private static bool TrySwitchToExistingTab(IntPtr cabinet, string targetPath, IShellWindowsDisp shellWindows = null, IList<string> selectedItems = null) {
+            bool ownShell = (shellWindows == null);
+            IShellWindowsDisp currentShell = shellWindows;
             try {
-                currentShell = shell ?? Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
-                dynamic windows = currentShell.Windows();
-                int count = windows.Count;
+                currentShell = shellWindows ?? ShellCom.CreateShellWindows();
+                if (currentShell == null) return false;
+                int count = currentShell.Count;
 
                 int tabIndex = 0;
                 for (int i = 0; i < count; i++) {
                     try {
-                        dynamic w = windows.Item(i);
-                        if (w == null) continue;
+                        IWebBrowser2Disp wb = currentShell.Item(i) as IWebBrowser2Disp;
+                        if (wb == null) continue;
 
-                        object hwndObj = w.HWND;
-                        if (hwndObj == null) continue;
-                        long hwnd = Convert.ToInt64(hwndObj);
-
-                        if (hwnd == (long)cabinet) {
-                            string tabPath = DaemonWatcher.ExtractPathFromBrowser(w);
+                        if (wb.HWND == (long)cabinet) {
+                            string tabPath = DaemonWatcher.ExtractPathFromBrowser(wb);
                             if (string.IsNullOrEmpty(tabPath)) {
-                                try { tabPath = (string)w.LocationURL; } catch {}
+                                try { tabPath = wb.LocationURL; } catch {}
                             }
 
                             if (IsPathMatch(targetPath, tabPath)) {
                                 string locName = null;
-                                try { locName = (string)w.LocationName; } catch {}
+                                try { locName = wb.LocationName; } catch {}
 
                                 // 若宿主窗口处于最小化状态，先恢复窗口以确保 UI Automation 能正常访问并切换 TabItem
                                 if (Win32.IsIconic(cabinet)) {
                                     Win32.ShowWindow(cabinet, Win32.SW_RESTORE);
                                 }
 
-                                // 通过 UI Automation 真正选中并激活该 Tab 页面
+                                // 通过局部 UI Automation 真正选中并激活该 Tab 页面
                                 bool switched = SwitchTabViaUIAutomation(cabinet, tabIndex, targetPath, locName);
                                 if (selectedItems != null && selectedItems.Count > 0) {
-                                    SelectItemsInBrowser(w, selectedItems);
+                                    SelectItemsInBrowser(wb, selectedItems);
                                 }
                                 return switched;
                             }
@@ -434,23 +502,30 @@ namespace ExplorerTabRouter {
                 }
             } catch {
             } finally {
-                if (ownShell && currentShell != null && Marshal.IsComObject(currentShell)) {
-                    try { Marshal.FinalReleaseComObject(currentShell); } catch {}
+                if (ownShell) {
+                    ShellCom.ReleaseCom(currentShell);
                 }
             }
             return false;
         }
 
         /// <summary>
-        /// 通过 UI Automation 查找并激活目标 Tab 标签（严格区分全等匹配与包含匹配，避免前缀子串误判）
+        /// 通过局部 UI Automation 查找并激活目标 Tab 标签（先锁定顶部 Tab 容器避免扫描文件列表，严格区分全等与包含匹配）
         /// </summary>
         public static bool SwitchTabViaUIAutomation(IntPtr cabinet, int tabIndex, string targetPath, string locationName = null) {
             try {
                 AutomationElement cabinetEl = AutomationElement.FromHandle(cabinet);
                 if (cabinetEl == null) return false;
 
+                Condition tabContainerCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Tab);
+                AutomationElement tabContainer = cabinetEl.FindFirst(TreeScope.Descendants, tabContainerCond);
+                AutomationElement searchRoot = tabContainer ?? cabinetEl;
+
                 Condition tabCondition = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
-                AutomationElementCollection tabItems = cabinetEl.FindAll(TreeScope.Descendants, tabCondition);
+                AutomationElementCollection tabItems = searchRoot.FindAll(TreeScope.Descendants, tabCondition);
+                if ((tabItems == null || tabItems.Count == 0) && tabContainer != null) {
+                    tabItems = cabinetEl.FindAll(TreeScope.Descendants, tabCondition);
+                }
                 if (tabItems == null || tabItems.Count == 0) return false;
 
                 AutomationElement targetTab = null;

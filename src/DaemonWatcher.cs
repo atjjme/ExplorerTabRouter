@@ -16,22 +16,18 @@ namespace ExplorerTabRouter {
         private ContextMenuStrip _contextMenu;
         private IntPtr _hookId = IntPtr.Zero;
         private Win32.WinEventDelegate _hookDelegate;
+        private IntPtr _foregroundHookId = IntPtr.Zero;
+        private Win32.WinEventDelegate _foregroundDelegate;
+        private readonly StringBuilder _classBuf = new StringBuilder(64);
         private readonly HashSet<IntPtr> _knownCabinets = new HashSet<IntPtr>();
         private readonly Dictionary<IntPtr, HashSet<IntPtr>> _cabinetTabs = new Dictionary<IntPtr, HashSet<IntPtr>>();
         private readonly Dictionary<IntPtr, IntPtr> _tabToCabinet = new Dictionary<IntPtr, IntPtr>();
         private readonly HashSet<IntPtr> _reparentedCabinets = new HashSet<IntPtr>();
         private readonly HashSet<IntPtr> _pendingInterception = new HashSet<IntPtr>();
         private int _lastTabDestroyedTick = 0;
+        private int _lastExplorerForegroundTick = 0;
         private readonly object _lock = new object();
         private bool _isPaused = false;
-
-        private static dynamic CreateShellInstance() {
-            try {
-                return Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
-            } catch {
-                return null;
-            }
-        }
 
         private void SyncCabinetTabs(IntPtr cabinet) {
             if (cabinet == IntPtr.Zero || !Win32.IsWindow(cabinet)) return;
@@ -112,6 +108,10 @@ namespace ExplorerTabRouter {
                     _knownCabinets.Add(h);
                     SyncCabinetTabs(h);
                 }
+                IntPtr fore = Win32.GetForegroundWindow();
+                if (fore != IntPtr.Zero && _knownCabinets.Contains(fore)) {
+                    _lastExplorerForegroundTick = Environment.TickCount;
+                }
             }
 
             // 初始化托盘图标（如果开启）
@@ -119,7 +119,7 @@ namespace ExplorerTabRouter {
                 InitTray();
             }
 
-            // 注册系统级窗口创建、显示与销毁监听 (EVENT_OBJECT_CREATE 到 EVENT_OBJECT_SHOW 涵盖 EVENT_OBJECT_DESTROY)
+            // 注册全局窗口创建/显示/销毁监听（idProcess=0 确保绝不漏截任何新启动的 explorer.exe 进程，配合零堆分配类名过滤）
             _hookDelegate = new Win32.WinEventDelegate(OnWindowEvent);
             _hookId = Win32.SetWinEventHook(
                 Win32.EVENT_OBJECT_CREATE,
@@ -131,7 +131,40 @@ namespace ExplorerTabRouter {
                 Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS
             );
 
+            // 监听低频系统前台切换事件，实时维护最近活跃的 Explorer 窗口状态
+            _foregroundDelegate = new Win32.WinEventDelegate(OnForegroundEvent);
+            _foregroundHookId = Win32.SetWinEventHook(
+                Win32.EVENT_SYSTEM_FOREGROUND,
+                Win32.EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero,
+                _foregroundDelegate,
+                0,
+                0,
+                Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS
+            );
+
             Application.Run();
+        }
+
+        private static bool IsClassName(StringBuilder buf, string expected) {
+            if (buf.Length != expected.Length) return false;
+            for (int i = 0; i < expected.Length; i++) {
+                if (buf[i] != expected[i]) return false;
+            }
+            return true;
+        }
+
+        private void OnForegroundEvent(IntPtr hWinEventHook, uint eventType, IntPtr hWnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime) {
+            if (_isPaused || hWnd == IntPtr.Zero) return;
+            _classBuf.Clear();
+            if (Win32.GetClassName(hWnd, _classBuf, _classBuf.Capacity) <= 0) return;
+            if (IsClassName(_classBuf, "CabinetWClass")) {
+                lock (_lock) {
+                    if (_knownCabinets.Contains(hWnd) && !_pendingInterception.Contains(hWnd)) {
+                        _lastExplorerForegroundTick = Environment.TickCount;
+                    }
+                }
+            }
         }
 
         private void InitTray() {
@@ -235,6 +268,7 @@ namespace ExplorerTabRouter {
                         _knownCabinets.Remove(hWnd);
                         _pendingInterception.Remove(hWnd);
                         _reparentedCabinets.Remove(hWnd);
+                        Win32.ForgetSavedWindowStyle(hWnd);
                         HashSet<IntPtr> oldTabs;
                         if (_cabinetTabs.TryGetValue(hWnd, out oldTabs)) {
                             foreach (IntPtr t in oldTabs) {
@@ -250,13 +284,17 @@ namespace ExplorerTabRouter {
                 return;
             }
 
-            // 2. 获取窗口类名
-            string className = Win32.GetWindowClassName(hWnd);
+            // 2. 获取窗口类名（零堆分配缓冲区原地比对，彻底消除全局 Hook 的托管内存/GC 压力）
+            _classBuf.Clear();
+            if (Win32.GetClassName(hWnd, _classBuf, _classBuf.Capacity) <= 0) return;
 
             // 3. 处理 ShellTabWindowClass (标签页)
-            if (className == "ShellTabWindowClass") {
+            if (IsClassName(_classBuf, "ShellTabWindowClass")) {
                 IntPtr root = Win32.GetAncestor(hWnd, Win32.GA_ROOT);
                 if (root != IntPtr.Zero) {
+                    if (eventType == Win32.EVENT_OBJECT_CREATE) {
+                        ExplorerManager.NotifyTabCreated(root, hWnd);
+                    }
                     lock (_lock) {
                         IntPtr oldRoot;
                         if (_tabToCabinet.TryGetValue(hWnd, out oldRoot) && oldRoot != IntPtr.Zero && oldRoot != root) {
@@ -288,7 +326,7 @@ namespace ExplorerTabRouter {
             }
 
             // 4. 只处理 CabinetWClass (Explorer 窗口)
-            if (className != "CabinetWClass") return;
+            if (!IsClassName(_classBuf, "CabinetWClass")) return;
 
             // 5. 检查是否正在拦截判断中
             lock (_lock) {
@@ -358,7 +396,20 @@ namespace ExplorerTabRouter {
             // 关键判断 4：查找系统中是否存在其他已有的宿主 Explorer 窗口（严格排除正在拦截的隐形窗口）
             List<IntPtr> allCabinets = Win32.GetAllCabinetWindows();
             IntPtr hostCabinet = IntPtr.Zero;
+            bool mayBeTearOff = Win32.IsMouseLButtonPressed();
+            IntPtr fore = Win32.GetForegroundWindow();
+            int nowTick = Environment.TickCount;
+
             lock (_lock) {
+                if (!mayBeTearOff) {
+                    if ((fore != IntPtr.Zero && fore != hWnd && _knownCabinets.Contains(fore)) ||
+                        (_lastExplorerForegroundTick != 0 && Math.Abs(unchecked(nowTick - _lastExplorerForegroundTick)) <= 600) ||
+                        (_lastTabDestroyedTick != 0 && Math.Abs(unchecked(nowTick - _lastTabDestroyedTick)) <= 800) ||
+                        _reparentedCabinets.Contains(hWnd)) {
+                        mayBeTearOff = true;
+                    }
+                }
+
                 hostCabinet = ExplorerManager.SelectBestCabinet(allCabinets, hWnd, _pendingInterception);
 
                 // 如果没有其他已有窗口，这本身就是第一个主窗口，直接放行
@@ -379,14 +430,19 @@ namespace ExplorerTabRouter {
 
             // 在后台线程中读取打开的路径并路由到已有窗口的 Tab 中
             ThreadPool.QueueUserWorkItem(state => {
-                HandleNewExplorerWindow(hWnd, hostCabinet);
+                HandleNewExplorerWindow(hWnd, hostCabinet, mayBeTearOff);
             });
         }
 
         private bool IsTabTearOff(IntPtr newHwnd) {
-            // 1. 鼠标左键仍处于按下状态（用户正在拖拽 Tab 拆分）
+            // 1. 鼠标左键仍处于按下状态且当前前台窗口是已知的 Explorer 窗口（仅当从已有资源管理器窗口拖出 Tab 时才可能是拆分，避免桌面双击文件夹误判）
             if (Win32.IsMouseLButtonPressed()) {
-                return true;
+                IntPtr fore = Win32.GetForegroundWindow();
+                lock (_lock) {
+                    if (fore != IntPtr.Zero && fore != newHwnd && _knownCabinets.Contains(fore)) {
+                        return true;
+                    }
+                }
             }
 
             lock (_lock) {
@@ -466,19 +522,20 @@ namespace ExplorerTabRouter {
             return false;
         }
 
-        private void HandleNewExplorerWindow(IntPtr newHwnd, IntPtr hostCabinet) {
-            dynamic shell = null;
+        private void HandleNewExplorerWindow(IntPtr newHwnd, IntPtr hostCabinet, bool mayBeTearOff) {
+            IShellWindowsDisp shellWindows = null;
             try {
+                using (Win32.EnterHighResTimer())
                 using (Win32.AttachToInteractiveDesktop()) {
-                    shell = CreateShellInstance();
+                    shellWindows = ShellCom.CreateShellWindows();
 
                     string openedPath = string.Empty;
                     List<string> selectedItems = null;
                     bool isSpecial = false;
 
-                    // 1. 超低延时自旋检测新窗口路径与标题 (每 10ms 轮询一次，最多等 800ms)
-                    for (int i = 0; i < 80; i++) {
-                        // 每次循环首先检查是否发生 Tab Tear-off
+                    // 1. 1ms 精度检测新窗口路径与标题（不占用主 STA 线程套间，最多等 2500ms）
+                    Stopwatch waitSw = Stopwatch.StartNew();
+                    while (waitSw.ElapsedMilliseconds < 2500) {
                         if (IsTabTearOff(newHwnd)) {
                             lock (_lock) {
                                 _pendingInterception.Remove(newHwnd);
@@ -489,24 +546,30 @@ namespace ExplorerTabRouter {
                         }
 
                         string curTitle = Win32.GetWindowTitle(newHwnd);
-                        openedPath = GetPathAndSelectionFromHwnd(newHwnd, shell, out selectedItems);
+                        if (IsSpecialSystemWindow(null, curTitle)) {
+                            isSpecial = true;
+                            break;
+                        }
+                        if (string.Equals(curTitle, "回收站", StringComparison.OrdinalIgnoreCase) ||
+                            curTitle.StartsWith("回收站 - ", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(curTitle, "Recycle Bin", StringComparison.OrdinalIgnoreCase) ||
+                            curTitle.StartsWith("Recycle Bin - ", StringComparison.OrdinalIgnoreCase)) {
+                            openedPath = "shell:RecycleBinFolder";
+                            break;
+                        }
+
+                        openedPath = GetPathAndSelectionFromHwnd(newHwnd, shellWindows, out selectedItems);
 
                         if (IsSpecialSystemWindow(openedPath, curTitle)) {
                             isSpecial = true;
                             break;
                         }
 
-                        if (string.IsNullOrEmpty(openedPath)) {
-                            if (string.Equals(curTitle, "回收站", StringComparison.OrdinalIgnoreCase) ||
-                                string.Equals(curTitle, "Recycle Bin", StringComparison.OrdinalIgnoreCase)) {
-                                openedPath = "shell:RecycleBinFolder";
-                                break;
-                            }
-                        } else {
+                        if (!string.IsNullOrEmpty(openedPath)) {
                             break;
                         }
 
-                        Thread.Sleep(10);
+                        Thread.Sleep(8);
                     }
 
                     // 2. 如果识别为控制面板等特殊系统窗口：放行并恢复显示
@@ -519,10 +582,10 @@ namespace ExplorerTabRouter {
                         return;
                     }
 
-                    // 3. 如果拿到了 openedPath，再额外做最多 10 次 × 10ms (100ms) 的 IsTabTearOff 确认
-                    // （以防 Explorer 先创建新窗口标签、几十毫秒后才从原窗口移除旧标签；同时捕获异步完成的选中项）
-                    if (!string.IsNullOrEmpty(openedPath)) {
-                        for (int j = 0; j < 10; j++) {
+                    // 3. 仅当可能为标签拖拽拆分时，才做最多 5 次 × 10ms (50ms) 的 IsTabTearOff 二次确认；
+                    //    桌面/浏览器/终端等外部打开场景直接 0ms 跳过死等与冗余等待
+                    if (!string.IsNullOrEmpty(openedPath) && mayBeTearOff) {
+                        for (int j = 0; j < 5; j++) {
                             if (IsTabTearOff(newHwnd)) {
                                 lock (_lock) {
                                     _pendingInterception.Remove(newHwnd);
@@ -533,7 +596,7 @@ namespace ExplorerTabRouter {
                             }
                             if (selectedItems == null || selectedItems.Count == 0) {
                                 List<string> lateSel;
-                                GetPathAndSelectionFromHwnd(newHwnd, shell, out lateSel);
+                                GetPathAndSelectionFromHwnd(newHwnd, shellWindows, out lateSel);
                                 if (lateSel != null && lateSel.Count > 0) {
                                     selectedItems = lateSel;
                                 }
@@ -581,10 +644,11 @@ namespace ExplorerTabRouter {
                     }
 
                     // 立即发送 WM_CLOSE 关闭多余新窗口
+                    Win32.ForgetSavedWindowStyle(newHwnd);
                     Win32.PostMessage(newHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
 
                     // 在宿主窗口中打开该路径（新标签或切换至已打开标签，并保留文件选中高亮）
-                    ExplorerManager.RouteOpenIntoCabinet(hostCabinet, openedPath, shell, selectedItems);
+                    ExplorerManager.RouteOpenIntoCabinet(hostCabinet, openedPath, shellWindows, selectedItems);
                     Win32.ForceForegroundWindow(hostCabinet);
 
                     // 路由完成后同步宿主窗口标签状态
@@ -598,24 +662,27 @@ namespace ExplorerTabRouter {
                 Win32.RestoreWindow(newHwnd);
                 RefreshAllKnownCabinetTabs();
             } finally {
-                if (shell != null && Marshal.IsComObject(shell)) {
-                    try { Marshal.FinalReleaseComObject(shell); } catch {}
-                }
+                ShellCom.ReleaseCom(shellWindows);
             }
         }
 
-        private static string GetPathAndSelectionFromHwnd(IntPtr hWnd, dynamic shell, out List<string> selectedItems) {
+        private static string GetPathAndSelectionFromHwnd(IntPtr hWnd, IShellWindowsDisp shellWindows, out List<string> selectedItems) {
             selectedItems = null;
-            if (shell == null) return string.Empty;
+            if (shellWindows == null) return string.Empty;
             try {
-                var windows = shell.Windows();
-                if (windows == null) return string.Empty;
-                foreach (dynamic w in (System.Collections.IEnumerable)windows) {
+                int count = shellWindows.Count;
+                for (int i = count - 1; i >= 0; i--) {
                     try {
-                        if (w != null && (long)w.HWND == (long)hWnd) {
-                            string p = ExtractPathFromBrowser(w);
+                        IWebBrowser2Disp wb = shellWindows.Item(i) as IWebBrowser2Disp;
+                        if (wb != null && wb.HWND == (long)hWnd) {
+                            string p = ExtractPathFromBrowser(wb);
                             if (!string.IsNullOrEmpty(p)) {
-                                selectedItems = ExtractSelectedPathsFromBrowser(w);
+                                // 仅当目标窗口已完成视图加载 (!Busy) 时才读取 SelectedItems，避免对即将关闭的窗口阻塞 ~1.9s
+                                bool isBusy = true;
+                                try { isBusy = wb.Busy; } catch {}
+                                if (!isBusy) {
+                                    selectedItems = ExtractSelectedPathsFromBrowser(wb);
+                                }
                                 return p;
                             }
                         }
@@ -625,10 +692,11 @@ namespace ExplorerTabRouter {
             return string.Empty;
         }
 
-        public static List<string> ExtractSelectedPathsFromBrowser(dynamic w) {
+        public static List<string> ExtractSelectedPathsFromBrowser(object browserObj) {
             List<string> list = null;
             try {
-                dynamic doc = w.Document;
+                IWebBrowser2Disp wb = browserObj as IWebBrowser2Disp;
+                dynamic doc = (wb != null) ? wb.Document : ((dynamic)browserObj).Document;
                 if (doc != null) {
                     dynamic items = doc.SelectedItems();
                     if (items != null) {
@@ -651,9 +719,30 @@ namespace ExplorerTabRouter {
             return list;
         }
 
-        public static string ExtractPathFromBrowser(dynamic w) {
+        public static string ExtractPathFromBrowser(object browserObj) {
+            IWebBrowser2Disp wb = browserObj as IWebBrowser2Disp;
+            // 1. 优先读取轻量级的 LocationURL (file:///...)，避免过早访问 Document.Folder.Self 引发跨进程阻塞
             try {
-                dynamic doc = w.Document;
+                string url = (wb != null) ? wb.LocationURL : (string)((dynamic)browserObj).LocationURL;
+                if (!string.IsNullOrEmpty(url)) {
+                    if (url.StartsWith("file:///", StringComparison.OrdinalIgnoreCase) ||
+                        url.StartsWith("file://", StringComparison.OrdinalIgnoreCase)) {
+                        return new Uri(url).LocalPath;
+                    }
+                }
+            } catch {}
+
+            // 2. 在访问 Document 前先检查 Busy：若窗口仍在加载视图，立即返回 null（0ms），绝不阻塞 ~2s 等待 ShellView 初始化
+            try {
+                bool isBusy = (wb != null) ? wb.Busy : (bool)((dynamic)browserObj).Busy;
+                if (isBusy) {
+                    return null;
+                }
+            } catch {}
+
+            // 3. 虚拟目录（如回收站、此电脑、控制面板等 LocationURL 为空且 !Busy 时）读取 Document.Folder.Self.Path
+            try {
+                dynamic doc = (wb != null) ? wb.Document : ((dynamic)browserObj).Document;
                 if (doc != null) {
                     dynamic folder = doc.Folder;
                     if (folder != null) {
@@ -666,11 +755,8 @@ namespace ExplorerTabRouter {
             } catch {}
 
             try {
-                string url = (string)w.LocationURL;
+                string url = (wb != null) ? wb.LocationURL : (string)((dynamic)browserObj).LocationURL;
                 if (!string.IsNullOrEmpty(url)) {
-                    if (url.StartsWith("file:///", StringComparison.OrdinalIgnoreCase)) {
-                        return new Uri(url).LocalPath;
-                    }
                     return url;
                 }
             } catch {}
@@ -683,6 +769,11 @@ namespace ExplorerTabRouter {
                 Win32.UnhookWinEvent(_hookId);
                 _hookId = IntPtr.Zero;
             }
+            if (_foregroundHookId != IntPtr.Zero) {
+                Win32.UnhookWinEvent(_foregroundHookId);
+                _foregroundHookId = IntPtr.Zero;
+            }
+
             lock (_lock) {
                 _knownCabinets.Clear();
                 _cabinetTabs.Clear();

@@ -37,6 +37,7 @@ namespace ExplorerTabRouter {
         public const int WS_EX_APPWINDOW = 0x00040000;
         public const uint LWA_ALPHA = 0x2;
 
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
         public const uint EVENT_OBJECT_CREATE = 0x8000;
         public const uint EVENT_OBJECT_SHOW = 0x8002;
         public const uint EVENT_OBJECT_DESTROY = 0x8001;
@@ -55,10 +56,14 @@ namespace ExplorerTabRouter {
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int attrValue, int attrSize);
         public const int DWMWA_NCRENDERING_POLICY = 2;
         public const int DWMNCRP_USEWINDOWSTYLE = 0;
         public const int DWMNCRP_DISABLED = 1;
         public const int DWMNCRP_ENABLED = 2;
+        public const int DWMWA_CLOAK = 13;
+        public const int DWMWA_CLOAKED = 14;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT {
@@ -157,6 +162,43 @@ namespace ExplorerTabRouter {
         [DllImport("kernel32.dll")]
         public static extern uint GetCurrentThreadId();
 
+        [DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(uint uPeriod);
+
+        private static int _highResTimerRefCount = 0;
+        private static readonly object _highResTimerLock = new object();
+
+        /// <summary>
+        /// 仅在一次路由活跃窗口期间临时开启 1ms 系统时钟精度，消除 15.6ms 休眠量化延迟；平时闲置零消耗
+        /// </summary>
+        public static IDisposable EnterHighResTimer() {
+            lock (_highResTimerLock) {
+                if (_highResTimerRefCount == 0) {
+                    try { timeBeginPeriod(1); } catch {}
+                }
+                _highResTimerRefCount++;
+            }
+            return new HighResTimerScope();
+        }
+
+        private sealed class HighResTimerScope : IDisposable {
+            private int _disposed = 0;
+            public void Dispose() {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                lock (_highResTimerLock) {
+                    if (_highResTimerRefCount > 0) {
+                        _highResTimerRefCount--;
+                        if (_highResTimerRefCount == 0) {
+                            try { timeEndPeriod(1); } catch {}
+                        }
+                    }
+                }
+            }
+        }
+
         [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
         public static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
 
@@ -187,11 +229,28 @@ namespace ExplorerTabRouter {
             return new IntPtr(SetWindowLong32(hWnd, nIndex, dwNewLong));
         }
 
+        private static readonly Dictionary<IntPtr, int> _savedExStyles = new Dictionary<IntPtr, int>();
+        private static readonly object _styleLock = new object();
+
+        public static void ForgetSavedWindowStyle(IntPtr hWnd) {
+            if (hWnd == IntPtr.Zero) return;
+            lock (_styleLock) {
+                _savedExStyles.Remove(hWnd);
+            }
+        }
+
         /// <summary>
-        /// 判断窗口是否正处于被本程序隐形拦截状态（避免被误选为宿主窗口）
+        /// 判断窗口是否正处于被本程序隐形拦截或系统 Cloak 状态（避免被误选为宿主窗口）
         /// </summary>
         public static bool IsWindowInterceptedHidden(IntPtr hWnd) {
             if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return true;
+            try {
+                int cloaked;
+                if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0) {
+                    return true;
+                }
+            } catch {}
+
             int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
             if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_LAYERED) != 0) {
                 uint crKey, dwFlags;
@@ -249,56 +308,76 @@ namespace ExplorerTabRouter {
         }
 
         /// <summary>
-        /// 原地隐形、完全透明并从任务栏剥离图标，彻底消除新窗口弹出与任务栏图标闪烁/融合感
-        /// 不移动坐标与不调用 SW_HIDE，以保护 Tab 拖出（Tear-off）定位与 Explorer 内部标签拆分流程
+        /// 原地隐形、完全透明并从任务栏剥离图标，彻底消除新窗口弹出与任务栏图标闪烁/融合感。
+        /// 记录原始 GWL_EXSTYLE 且不禁用 DWM 边框，确保 RestoreWindow 时完整还原，不破坏 Win11 XAML Islands 布局。
         /// </summary>
         public static void MakeWindowInvisibleOffscreen(IntPtr hWnd) {
-            if (hWnd == IntPtr.Zero) return;
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return;
             try {
-                // 1. 设置 ToolWindow 并剥离 AppWindow 样式（通知系统绝不为其分配任务栏按钮）
+                // 1. 记录原始扩展样式，设置 Layered + ToolWindow 并剥离 AppWindow 样式
                 int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+                lock (_styleLock) {
+                    if (!_savedExStyles.ContainsKey(hWnd)) {
+                        _savedExStyles[hWnd] = exStyle;
+                    }
+                }
                 SetWindowLong(hWnd, GWL_EXSTYLE, (exStyle | WS_EX_LAYERED | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW);
 
                 // 2. 从任务栏直接删除该窗口项
                 RemoveFromTaskbar(hWnd);
 
-                // 3. 置为 0% 透明度 (完全不可见)
+                // 3. 置为 0% 透明度 (跨进程完全不可见)
                 SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
-
-                // 4. 关闭 DWM 边框与阴影渲染以消除透明窗口阴影轮廓
-                int policy = DWMNCRP_DISABLED;
-                DwmSetWindowAttribute(hWnd, DWMWA_NCRENDERING_POLICY, ref policy, sizeof(int));
             } catch {}
         }
 
         /// <summary>
-        /// 将被临时原地隐形的窗口恢复原貌并置前显示
+        /// 将被临时隐形的窗口恢复原貌并置前显示
         /// 保持窗口原位尺寸与坐标（确保拖拽拆分的标签窗口精准停留在用户松手位置）
         /// </summary>
         public static void RestoreWindow(IntPtr hWnd, RECT? originalRect = null) {
-            if (hWnd == IntPtr.Zero) return;
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) {
+                ForgetSavedWindowStyle(hWnd);
+                return;
+            }
             try {
-                // 1. 还原扩展样式：移除 WS_EX_TOOLWINDOW，恢复 WS_EX_APPWINDOW
-                int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
-                SetWindowLong(hWnd, GWL_EXSTYLE, (exStyle | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW);
-
-                // 2. 恢复 DWM 边框/阴影渲染
-                int policy = DWMNCRP_USEWINDOWSTYLE;
-                DwmSetWindowAttribute(hWnd, DWMWA_NCRENDERING_POLICY, ref policy, sizeof(int));
-
-                // 3. 恢复 100% 不透明度
+                // 1. 先恢复 100% 不透明度，再精确还原原始扩展样式（彻底移除 WS_EX_LAYERED 和 WS_EX_TOOLWINDOW）
                 SetLayeredWindowAttributes(hWnd, 0, 255, LWA_ALPHA);
 
-                // 4. 重新加回任务栏
+                int restoredStyle;
+                bool hasSaved;
+                lock (_styleLock) {
+                    hasSaved = _savedExStyles.TryGetValue(hWnd, out restoredStyle);
+                    if (hasSaved) {
+                        _savedExStyles.Remove(hWnd);
+                    }
+                }
+                if (hasSaved) {
+                    SetWindowLong(hWnd, GWL_EXSTYLE, restoredStyle);
+                } else {
+                    int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+                    SetWindowLong(hWnd, GWL_EXSTYLE, (exStyle | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW & ~WS_EX_LAYERED);
+                }
+
+                bool wasVisible = IsWindowVisible(hWnd);
+
+                // 2. 仅当窗口原本可见时才加回任务栏、调整位置并置前激活；
+                //    若窗口从未显示（系统后台隐藏创建的 CabinetWClass），仅还原样式，绝不强行弹出或加入任务栏！
+                if (!wasVisible) {
+                    SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                    return;
+                }
+
+                // 3. 重新加回任务栏
                 AddToTaskbar(hWnd);
 
-                // 5. 还原窗口几何位置：仅当窗口坐标真正处于屏幕外时才调整
+                // 4. 刷新非客户区框架（仅当窗口坐标真正处于屏幕外时才调整位置）
                 RECT curRect;
                 GetWindowRect(hWnd, out curRect);
                 if (curRect.Left < -10000) {
                     if (originalRect.HasValue && originalRect.Value.Left > -10000 && originalRect.Value.Width > 100 && originalRect.Value.Height > 100) {
                         RECT r = originalRect.Value;
-                        SetWindowPos(hWnd, IntPtr.Zero, r.Left, r.Top, r.Width, r.Height, SWP_NOZORDER | SWP_SHOWWINDOW);
+                        SetWindowPos(hWnd, IntPtr.Zero, r.Left, r.Top, r.Width, r.Height, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
                     } else {
                         // 默认居中主屏幕显示
                         int screenW = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea.Width;
@@ -307,14 +386,13 @@ namespace ExplorerTabRouter {
                         int h = Math.Min(700, (int)(screenH * 0.8));
                         int x = (screenW - w) / 2;
                         int y = (screenH - h) / 2;
-                        SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW);
+                        SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
                     }
                 } else {
-                    SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+                    SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
                 }
 
-                // 6. 显示并置前激活
-                ShowWindow(hWnd, SW_SHOWNORMAL);
+                // 5. 置前激活（不调用 SW_SHOWNORMAL，避免破坏原本最大化窗口状态）
                 ForceForegroundWindow(hWnd);
             } catch {}
         }
@@ -346,7 +424,7 @@ namespace ExplorerTabRouter {
         private static readonly IntPtr HWND_TOP = new IntPtr(0);
 
         /// <summary>
-        /// 强行将窗口置前激活（突破 Windows 限制，彻底消除任务栏呼吸灯拦截）
+        /// 强行将窗口置前激活（优先直接置前避免误触 Alt 菜单提示，仅失败时启用突破前台锁定兜底）
         /// </summary>
         public static void ForceForegroundWindow(IntPtr hWnd) {
             if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return;
@@ -363,6 +441,13 @@ namespace ExplorerTabRouter {
                 return;
             }
 
+            // 优先直接尝试 SetForegroundWindow，避免无条件模拟 Alt 键引起菜单快捷键提示或窗口闪烁
+            if (SetForegroundWindow(hWnd) && GetForegroundWindow() == hWnd) {
+                BringWindowToTop(hWnd);
+                return;
+            }
+
+            foreHwnd = GetForegroundWindow();
             uint currentThread = GetCurrentThreadId();
             uint foreThread = 0;
             if (foreHwnd != IntPtr.Zero) {
@@ -388,12 +473,13 @@ namespace ExplorerTabRouter {
                 BringWindowToTop(hWnd);
                 SetForegroundWindow(hWnd);
 
-                // 通过快速 TOPMOST -> NOTOPMOST 刷新窗口 Z-Order，确保必居最前
-                SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                SetWindowPos(hWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-
-                SetForegroundWindow(hWnd);
+                if (GetForegroundWindow() != hWnd) {
+                    // 通过快速 TOPMOST -> NOTOPMOST 刷新窗口 Z-Order，确保必居最前
+                    SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetWindowPos(hWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetForegroundWindow(hWnd);
+                }
             } finally {
                 if (attachedFore) AttachThreadInput(currentThread, foreThread, false);
                 if (attachedTarget) AttachThreadInput(currentThread, targetThread, false);
