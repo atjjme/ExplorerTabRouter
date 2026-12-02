@@ -24,6 +24,8 @@ namespace ExplorerTabRouter {
         private readonly Dictionary<IntPtr, IntPtr> _tabToCabinet = new Dictionary<IntPtr, IntPtr>();
         private readonly HashSet<IntPtr> _reparentedCabinets = new HashSet<IntPtr>();
         private readonly HashSet<IntPtr> _pendingInterception = new HashSet<IntPtr>();
+        private readonly HashSet<IntPtr> _preCloakedCabinets = new HashSet<IntPtr>();
+        private readonly HashSet<IntPtr> _closingCabinets = new HashSet<IntPtr>();
         private int _lastTabDestroyedTick = 0;
         private int _lastExplorerForegroundTick = 0;
         private readonly object _lock = new object();
@@ -102,12 +104,23 @@ namespace ExplorerTabRouter {
             // 自动清理可能存在的历史遗留注册表关联（含静默模式），确保内部浏览绝不被误伤
             RegistryHelper.CleanupLegacyFolderAssociation();
 
-            // 初始化已知 Explorer 窗口与标签状态（严格忽略 Windows 11 后台不可见的预热窗口）
+            // 初始化已知 Explorer 窗口与标签状态；若已有可见宿主窗口，对后台隐藏的预热窗口提前施加预隐身衣以实现 0 闪烁
             lock (_lock) {
-                foreach (IntPtr h in Win32.GetAllCabinetWindows()) {
+                List<IntPtr> allInit = Win32.GetAllCabinetWindows();
+                List<IntPtr> hiddenPrewarm = null;
+                foreach (IntPtr h in allInit) {
                     if (Win32.IsWindowVisible(h) && !Win32.IsWindowInterceptedHidden(h)) {
                         _knownCabinets.Add(h);
                         SyncCabinetTabs(h);
+                    } else if (!Win32.IsWindowVisible(h)) {
+                        if (hiddenPrewarm == null) hiddenPrewarm = new List<IntPtr>();
+                        hiddenPrewarm.Add(h);
+                    }
+                }
+                if (_knownCabinets.Count > 0 && hiddenPrewarm != null) {
+                    foreach (IntPtr h in hiddenPrewarm) {
+                        Win32.PreCloakWindowBeforeShow(h);
+                        _preCloakedCabinets.Add(h);
                     }
                 }
                 IntPtr fore = Win32.GetForegroundWindow();
@@ -266,6 +279,10 @@ namespace ExplorerTabRouter {
                             tabs.Remove(hWnd);
                         }
                     }
+                    _closingCabinets.Remove(hWnd);
+                    if (_preCloakedCabinets.Remove(hWnd)) {
+                        Win32.ForgetSavedWindowStyle(hWnd);
+                    }
                     if (_knownCabinets.Contains(hWnd)) {
                         _knownCabinets.Remove(hWnd);
                         _pendingInterception.Remove(hWnd);
@@ -330,19 +347,39 @@ namespace ExplorerTabRouter {
             // 4. 只处理 CabinetWClass (Explorer 窗口)
             if (!IsClassName(_classBuf, "CabinetWClass")) return;
 
-            // 5. 检查是否正在拦截判断中
+            // 5. 未显示 (EVENT_OBJECT_CREATE) 阶段：先判断是否预隐身，绝不加入 _knownCabinets 也不启动拦截线程
+            if (!Win32.IsWindowVisible(hWnd)) {
+                lock (_lock) {
+                    if (_pendingInterception.Contains(hWnd) || _knownCabinets.Contains(hWnd) || _preCloakedCabinets.Contains(hWnd)) {
+                        return;
+                    }
+                }
+                if (Win32.IsCtrlShiftPressed() || IsTabTearOff(hWnd)) {
+                    return;
+                }
+                List<IntPtr> preCabinets = Win32.GetAllCabinetWindows();
+                lock (_lock) {
+                    if (ExplorerManager.SelectBestCabinet(preCabinets, hWnd, _pendingInterception) != IntPtr.Zero) {
+                        Win32.PreCloakWindowBeforeShow(hWnd);
+                        _preCloakedCabinets.Add(hWnd);
+                    }
+                }
+                return;
+            }
+
+            // 6. 窗口真正弹出 (EVENT_OBJECT_SHOW) 阶段：检查是否正在拦截或已是已知窗口
+            bool wasPreCloaked = false;
             lock (_lock) {
+                if (_closingCabinets.Contains(hWnd)) {
+                    Win32.MakeWindowInvisibleOffscreen(hWnd);
+                    return;
+                }
                 if (_pendingInterception.Contains(hWnd)) {
-                    // 例如 EVENT_OBJECT_CREATE 后紧接着触发 EVENT_OBJECT_SHOW，保持隐形
                     Win32.MakeWindowInvisibleOffscreen(hWnd);
                     return;
                 }
 
-                // 忽略 Windows 11 后台预创建的不可见预热窗口（Vis=False），既不加入 _knownCabinets 也不提前 DeleteTab，
-                // 等其真正触发 EVENT_OBJECT_SHOW 变为可见时再第一时间拦截。
-                if (!Win32.IsWindowVisible(hWnd)) return;
-
-                // 6. 清理已失效句柄并判断是否已是已知窗口
+                // 清理已失效句柄
                 List<IntPtr> stale = null;
                 foreach (IntPtr k in _knownCabinets) {
                     if (!Win32.IsWindow(k)) {
@@ -355,6 +392,8 @@ namespace ExplorerTabRouter {
                         _knownCabinets.Remove(s);
                         _pendingInterception.Remove(s);
                         _reparentedCabinets.Remove(s);
+                        _preCloakedCabinets.Remove(s);
+                        _closingCabinets.Remove(s);
                         HashSet<IntPtr> oldTabs;
                         if (_cabinetTabs.TryGetValue(s, out oldTabs)) {
                             foreach (IntPtr t in oldTabs) {
@@ -368,7 +407,12 @@ namespace ExplorerTabRouter {
                     }
                 }
 
-                if (_knownCabinets.Contains(hWnd)) return;
+                if (_knownCabinets.Contains(hWnd)) {
+                    _preCloakedCabinets.Remove(hWnd);
+                    return;
+                }
+
+                wasPreCloaked = _preCloakedCabinets.Remove(hWnd);
             }
 
             // 关键判断 1：检查是否是标签拖出拆分 (Tab Tear-off)
@@ -377,6 +421,7 @@ namespace ExplorerTabRouter {
                     _knownCabinets.Add(hWnd);
                     SyncCabinetTabs(hWnd);
                 }
+                if (wasPreCloaked) Win32.RestoreWindow(hWnd);
                 return;
             }
 
@@ -386,6 +431,7 @@ namespace ExplorerTabRouter {
                     _knownCabinets.Add(hWnd);
                     SyncCabinetTabs(hWnd);
                 }
+                if (wasPreCloaked) Win32.RestoreWindow(hWnd);
                 return;
             }
 
@@ -396,6 +442,7 @@ namespace ExplorerTabRouter {
                     _knownCabinets.Add(hWnd);
                     SyncCabinetTabs(hWnd);
                 }
+                if (wasPreCloaked) Win32.RestoreWindow(hWnd);
                 return;
             }
 
@@ -422,6 +469,7 @@ namespace ExplorerTabRouter {
                 if (hostCabinet == IntPtr.Zero) {
                     _knownCabinets.Add(hWnd);
                     SyncCabinetTabs(hWnd);
+                    if (wasPreCloaked) Win32.RestoreWindow(hWnd);
                     return;
                 }
 
@@ -643,6 +691,19 @@ namespace ExplorerTabRouter {
                     }
 
                     // 5. 确认是外部打开的文件夹（或回收站）：
+                    // 在路由期间将 newHwnd 标记为 _closingCabinets（并保持在 _pendingInterception 中），
+                    // 防止 Explorer 内部二次 SHOW 触发重复拦截或显形；
+                    // 先在宿主窗口中打开该路径并置前，再静默关闭早已隐形的废弃窗口
+                    lock (_lock) {
+                        _closingCabinets.Add(newHwnd);
+                    }
+
+                    ExplorerManager.RouteOpenIntoCabinet(hostCabinet, openedPath, shellWindows, selectedItems);
+                    Win32.ForceForegroundWindow(hostCabinet);
+
+                    Win32.ForgetSavedWindowStyle(newHwnd);
+                    Win32.PostMessage(newHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+
                     lock (_lock) {
                         _pendingInterception.Remove(newHwnd);
                         _knownCabinets.Remove(newHwnd);
@@ -654,14 +715,6 @@ namespace ExplorerTabRouter {
                             _cabinetTabs.Remove(newHwnd);
                         }
                     }
-
-                    // 立即发送 WM_CLOSE 关闭多余新窗口
-                    Win32.ForgetSavedWindowStyle(newHwnd);
-                    Win32.PostMessage(newHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-
-                    // 在宿主窗口中打开该路径（新标签或切换至已打开标签，并保留文件选中高亮）
-                    ExplorerManager.RouteOpenIntoCabinet(hostCabinet, openedPath, shellWindows, selectedItems);
-                    Win32.ForceForegroundWindow(hostCabinet);
 
                     // 路由完成后同步宿主窗口标签状态
                     RefreshAllKnownCabinetTabs();
@@ -786,12 +839,23 @@ namespace ExplorerTabRouter {
                 _foregroundHookId = IntPtr.Zero;
             }
 
+            List<IntPtr> toRestorePreCloaked = null;
             lock (_lock) {
+                if (_preCloakedCabinets.Count > 0) {
+                    toRestorePreCloaked = new List<IntPtr>(_preCloakedCabinets);
+                }
                 _knownCabinets.Clear();
                 _cabinetTabs.Clear();
                 _tabToCabinet.Clear();
                 _reparentedCabinets.Clear();
                 _pendingInterception.Clear();
+                _preCloakedCabinets.Clear();
+                _closingCabinets.Clear();
+            }
+            if (toRestorePreCloaked != null) {
+                foreach (IntPtr h in toRestorePreCloaked) {
+                    Win32.RestoreWindow(h);
+                }
             }
             if (_trayIcon != null) {
                 _trayIcon.Visible = false;

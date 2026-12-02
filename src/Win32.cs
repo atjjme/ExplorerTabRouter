@@ -317,6 +317,24 @@ namespace ExplorerTabRouter {
         }
 
         /// <summary>
+        /// 在窗口尚未显示 (Vis=False) 时提前施加透明与 ToolWindow 样式（不调用 RemoveFromTaskbar），
+        /// 确保其被复用或首次 ShowWindow 时第一帧即 100% 隐形且绝不闪出任务栏按钮
+        /// </summary>
+        public static void PreCloakWindowBeforeShow(IntPtr hWnd) {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return;
+            try {
+                int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+                lock (_styleLock) {
+                    if (!_savedExStyles.ContainsKey(hWnd)) {
+                        _savedExStyles[hWnd] = exStyle;
+                    }
+                }
+                SetWindowLong(hWnd, GWL_EXSTYLE, (exStyle | WS_EX_LAYERED | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW);
+                SetLayeredWindowAttributes(hWnd, 0, 0, LWA_ALPHA);
+            } catch {}
+        }
+
+        /// <summary>
         /// 原地隐形、完全透明并从任务栏剥离图标，彻底消除新窗口弹出与任务栏图标闪烁/融合感。
         /// 记录原始 GWL_EXSTYLE 且不禁用 DWM 边框，确保 RestoreWindow 时完整还原，不破坏 Win11 XAML Islands 布局。
         /// </summary>
