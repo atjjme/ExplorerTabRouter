@@ -275,36 +275,45 @@ namespace ExplorerTabRouter {
             [PreserveSig] int SetActiveAlt(IntPtr hWnd);
         }
 
-        private static ITaskbarList _taskbarList;
-        private static readonly object _taskbarLock = new object();
+        [ThreadStatic]
+        private static ITaskbarList _threadTaskbarList;
+
+        private static ITaskbarList GetThreadTaskbarList() {
+            if (_threadTaskbarList != null) return _threadTaskbarList;
+            try {
+                Type t = Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11d0-958A-006097C9A090"));
+                if (t != null) {
+                    ITaskbarList tb = (ITaskbarList)Activator.CreateInstance(t);
+                    tb.HrInit();
+                    _threadTaskbarList = tb;
+                }
+            } catch {}
+            return _threadTaskbarList;
+        }
 
         public static void RemoveFromTaskbar(IntPtr hWnd) {
             if (hWnd == IntPtr.Zero) return;
             try {
-                if (_taskbarList == null) {
-                    lock (_taskbarLock) {
-                        if (_taskbarList == null) {
-                            Type t = Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11d0-958A-006097C9A090"));
-                            if (t != null) {
-                                _taskbarList = (ITaskbarList)Activator.CreateInstance(t);
-                                _taskbarList.HrInit();
-                            }
-                        }
-                    }
-                }
-                if (_taskbarList != null) {
-                    _taskbarList.DeleteTab(hWnd);
+                ITaskbarList tb = GetThreadTaskbarList();
+                if (tb != null) {
+                    tb.DeleteTab(hWnd);
                 }
             } catch {}
         }
 
-        public static void AddToTaskbar(IntPtr hWnd) {
-            if (hWnd == IntPtr.Zero) return;
+        public static bool AddToTaskbar(IntPtr hWnd) {
+            if (hWnd == IntPtr.Zero) return false;
             try {
-                if (_taskbarList != null) {
-                    _taskbarList.AddTab(hWnd);
+                ITaskbarList tb = GetThreadTaskbarList();
+                if (tb != null) {
+                    int hr = tb.AddTab(hWnd);
+                    if (hr == 0) {
+                        tb.ActivateTab(hWnd);
+                        return true;
+                    }
                 }
             } catch {}
+            return false;
         }
 
         /// <summary>

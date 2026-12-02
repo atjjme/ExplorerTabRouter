@@ -102,11 +102,13 @@ namespace ExplorerTabRouter {
             // 自动清理可能存在的历史遗留注册表关联（含静默模式），确保内部浏览绝不被误伤
             RegistryHelper.CleanupLegacyFolderAssociation();
 
-            // 初始化已知 Explorer 窗口与标签状态
+            // 初始化已知 Explorer 窗口与标签状态（严格忽略 Windows 11 后台不可见的预热窗口）
             lock (_lock) {
                 foreach (IntPtr h in Win32.GetAllCabinetWindows()) {
-                    _knownCabinets.Add(h);
-                    SyncCabinetTabs(h);
+                    if (Win32.IsWindowVisible(h) && !Win32.IsWindowInterceptedHidden(h)) {
+                        _knownCabinets.Add(h);
+                        SyncCabinetTabs(h);
+                    }
                 }
                 IntPtr fore = Win32.GetForegroundWindow();
                 if (fore != IntPtr.Zero && _knownCabinets.Contains(fore)) {
@@ -336,6 +338,10 @@ namespace ExplorerTabRouter {
                     return;
                 }
 
+                // 忽略 Windows 11 后台预创建的不可见预热窗口（Vis=False），既不加入 _knownCabinets 也不提前 DeleteTab，
+                // 等其真正触发 EVENT_OBJECT_SHOW 变为可见时再第一时间拦截。
+                if (!Win32.IsWindowVisible(hWnd)) return;
+
                 // 6. 清理已失效句柄并判断是否已是已知窗口
                 List<IntPtr> stale = null;
                 foreach (IntPtr k in _knownCabinets) {
@@ -404,7 +410,7 @@ namespace ExplorerTabRouter {
                 if (!mayBeTearOff) {
                     if ((fore != IntPtr.Zero && fore != hWnd && _knownCabinets.Contains(fore)) ||
                         (_lastExplorerForegroundTick != 0 && Math.Abs(unchecked(nowTick - _lastExplorerForegroundTick)) <= 600) ||
-                        (_lastTabDestroyedTick != 0 && Math.Abs(unchecked(nowTick - _lastTabDestroyedTick)) <= 800) ||
+                        (_lastTabDestroyedTick != 0 && Math.Abs(unchecked(nowTick - _lastTabDestroyedTick)) <= 400) ||
                         _reparentedCabinets.Contains(hWnd)) {
                         mayBeTearOff = true;
                     }
@@ -460,12 +466,15 @@ namespace ExplorerTabRouter {
                     }
                 }
 
-                // 4. 最近 800ms 内有已知窗口的 Tab 被销毁/移出（拖拽拆分过程中原窗口 Tab 销毁）
-                if (_lastTabDestroyedTick != 0 && Math.Abs(unchecked(Environment.TickCount - _lastTabDestroyedTick)) <= 800) {
+                // 4. 最近 400ms 内有已知窗口的 Tab 被销毁，且前台确为已知 Explorer（防止刚关标签去桌面双击误判成拖出拆分）
+                IntPtr fore = Win32.GetForegroundWindow();
+                bool explorerRecentlyActive = (fore != IntPtr.Zero && fore != newHwnd && _knownCabinets.Contains(fore)) ||
+                                              (_lastExplorerForegroundTick != 0 && Math.Abs(unchecked(Environment.TickCount - _lastExplorerForegroundTick)) <= 400);
+                if (explorerRecentlyActive && _lastTabDestroyedTick != 0 && Math.Abs(unchecked(Environment.TickCount - _lastTabDestroyedTick)) <= 400) {
                     return true;
                 }
 
-                // 5. 遍历所有已有窗口，检查是否有存活的旧标签从原窗口移出（Reparented）或实时标签数减少
+                // 5. 遍历所有已有窗口，仅当检测到仍有存活旧标签从原窗口迁移拆分出去了（Reparented）才判定为拖出拆分
                 foreach (KeyValuePair<IntPtr, HashSet<IntPtr>> kvp in _cabinetTabs) {
                     IntPtr existCab = kvp.Key;
                     if (existCab == newHwnd || !Win32.IsWindow(existCab)) continue;
@@ -495,7 +504,7 @@ namespace ExplorerTabRouter {
                         }
                     }
 
-                    if (hasMigratedTab || currentTabs.Count < knownTabs.Count) {
+                    if (hasMigratedTab) {
                         return true;
                     }
                 }
@@ -605,10 +614,13 @@ namespace ExplorerTabRouter {
                         }
                     }
 
-                    // 4. 如果超时后仍未捕获到任何有效路径：安全回退恢复新窗口显示
+                    // 4. 如果超时后仍未捕获到任何有效路径：安全回退恢复新窗口显示（若仍不可见则移出 _knownCabinets）
                     if (string.IsNullOrEmpty(openedPath)) {
                         lock (_lock) {
                             _pendingInterception.Remove(newHwnd);
+                            if (!Win32.IsWindowVisible(newHwnd)) {
+                                _knownCabinets.Remove(newHwnd);
+                            }
                         }
                         Win32.RestoreWindow(newHwnd);
                         RefreshAllKnownCabinetTabs();
